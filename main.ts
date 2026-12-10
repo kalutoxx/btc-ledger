@@ -1,10 +1,16 @@
-// BTC Ledger — causal swing bot (EMA trend rider + breakdown exits).
+// BTC Ledger v2 — causal swing bot (EMA trend rider + breakdown exits +
+// 50% scale-out at +2%).
 //
 // Strategy (tuned on the 288-step practice window, walk-forward split):
 //   - Warm-up: no buys before step 48 (12h in), so EMA/RSI are real.
 //   - Entry: buy 100% of holdings into the ONE asset whose fast EMA(12) is
 //     above its slow EMA(32) and whose RSI(14) is in [30, 65]. One position
 //     at a time (max_pos 1), no cooldown, no buys after step 275.
+//   - Scale-out (v2): while holding, once per position, when close >=
+//     entry close x 1.02, sell half the position (pct = round(50 x position
+//     value / equity), clamped 20..100; 50 in the single-position case).
+//     The remaining half exits on the unchanged rules below. The flag is
+//     cleared when the position fully exits.
 //   - Exit: sell 100% when RSI(14) > 75, or fast EMA < slow EMA x (1 - 1%),
 //     or equity drawdown (vs the 96-line trailing peak) > 8%.
 //   - The bot mirrors its own ledger (BTC balance, quantities, pending
@@ -14,12 +20,16 @@
 //     decision uses only candles already received.
 //
 // Practice-window result (exact-engine simulator, reproduced by grade-local):
-//   score 1.1091 BTC (1,109,057,103,636 pBTC), final 1.1451 BTC,
-//   worst drawdown 3.1479%, 11 trades. Walk-forward: half 1 = 0.9883,
-//   half 2 = 1.0725. Hold = 1.0000; buy-and-hold ETH = 1.0689; naive
-//   1-candle momentum baseline = 0.6209. The first genuinely causal entry
-//   on the dev board is 1.2569 and the DP optimum (perfect foresight,
-//   not causal) is 1.4295 — this bot does not claim to reach either.
+//   score 1.1005 BTC (1,100,519,145,216 pBTC), final 1.1247 BTC,
+//   worst drawdown 2.1498%, 17 trades. Walk-forward: half 1 = 0.9977,
+//   half 2 = 1.0547 (worst-half 0.9977, up from v1's 0.9883). v1 (no
+//   scale-out) scored 1.1091 / 1.1451 / 3.15% / 11 trades: v2 trades a
+//   little full-window score for a much smaller drawdown, which is what
+//   the score's (1 - DD) factor punishes. Hold = 1.0000; buy-and-hold
+//   ETH = 1.0689; naive 1-candle momentum baseline = 0.6209. The first
+//   genuinely causal entry on the dev board is 1.2569 and the DP optimum
+//   (perfect foresight, not causal) is 1.4295 — this bot does not claim
+//   to reach either.
 //
 // Protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…",
@@ -54,6 +64,8 @@ const DD_HALT = 0.04; // block new buys while equity DD (trailing peak) > 4%
 const DD_EXIT = 0.08; // exit everything when equity DD (trailing peak) > 8%
 const GUARD_WINDOW = 96; // lines of equity history the trailing peak covers
 const EXIT_BAND = 0.01; // exit when fast EMA < slow EMA x (1 - 1%)
+const SCALE_OUT_TP = 0.02; // bank half the position once close >= entry x 1.02
+const SCALE_OUT_FRAC = 0.5; // fraction of the position value to bank
 
 const AF = 2 / (EMA_FAST + 1);
 const AS = 2 / (EMA_SLOW + 1);
@@ -64,6 +76,15 @@ function value(q: bigint, p: bigint): bigint {
 }
 function afterFee(x: bigint): bigint {
   return (x * 9970n) / 10000n; // floor(x x 9970 / 10000), the 0.3% fee
+}
+
+/** Python round(): ties to even — matches the reference simulator exactly. */
+function pyRound(x: number): number {
+  const f = Math.floor(x);
+  const d = x - f;
+  if (d < 0.5) return f;
+  if (d > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
 }
 
 interface AssetState {
@@ -79,6 +100,7 @@ interface AssetState {
   seen: boolean;
   runHigh: bigint; // highest close since entry (trailing-stop bookkeeping)
   entryClose: bigint;
+  scaled: boolean; // true once this position banked half at +2% (v2 scale-out)
   cool: number; // step index of the last sell (cooldown bookkeeping)
 }
 
@@ -98,7 +120,7 @@ function stateFor(asset: string): AssetState {
     s = {
       qty: 0n, latest: 0n, pending: null,
       emaF: 0, emaS: 0, rsiG: 0, rsiL: 0, rsiN: 0, rsiPrev: 0,
-      seen: false, runHigh: 0n, entryClose: 0n, cool: -1e9,
+      seen: false, runHigh: 0n, entryClose: 0n, scaled: false, cool: -1e9,
     };
     assets.set(asset, s);
   }
@@ -220,6 +242,21 @@ function decide(line: string): object {
   // (4) Decide.
   if (held) {
     if (closeB > s.runHigh) s.runHigh = closeB;
+    // v2 scale-out: once per position, bank half when close >= entry x 1.02.
+    // Checked before the full exits, exactly as in the reference simulator.
+    if (!s.scaled && Number(closeB) >= Number(s.entryClose) * (1 + SCALE_OUT_TP)) {
+      const frac = Number(value(s.qty, s.latest)) / Number(e);
+      const raw = pyRound(SCALE_OUT_FRAC * frac * 100);
+      if (raw >= 20 && s.pending === null) {
+        const pct = Math.min(raw, 100);
+        const amount = (s.qty * BigInt(pct)) / 100n;
+        if (amount > 0n) {
+          s.pending = { side: 'sell', amount, t: tt };
+          s.scaled = true;
+          return { action: 'sell', pct };
+        }
+      }
+    }
     let exitNow = false;
     if (fast < slow * (1 - EXIT_BAND)) exitNow = true;
     if (rsi > RSI_SELL) exitNow = true;
@@ -231,6 +268,9 @@ function decide(line: string): object {
     }
     return HOLD;
   }
+  // The position is fully out: clear the scale-out flag (mirrors the
+  // reference simulator, which discards the asset from its scaled set here).
+  if (s.scaled) s.scaled = false;
   const buySig = fast > slow && rsi >= RSI_BUY_LO && rsi <= RSI_BUY_HI;
   if (buySig && k >= WARMUP_STEPS && k < BUY_CUTOFF_STEPS && s.pending === null &&
       k - s.cool >= 0 && positions() < MAX_POS && dd < DD_HALT) {

@@ -1,4 +1,4 @@
-# BTC Ledger — Strategy
+# BTC Ledger — Strategy (v2)
 
 ## What it is
 
@@ -8,6 +8,31 @@ It starts with 1 BTC of paper money and trades ETH, SOL and RAY against BTC on
 the killer: a strategy that makes +10% but suffers an 8% drawdown scores
 1.10 x 0.92 = 1.012, while one that makes +5% with a 2% drawdown scores
 1.05 x 0.98 = 1.029.
+
+## v2 change: 50% scale-out at +2%
+
+v1 (shipped) was a pure trend rider: score 1.1091, final 1.1451, worst DD
+3.15%, 11 trades, walk-forward halves 0.9883 / 1.0725. Its half-1 weakness
+was entirely the drawdown multiplier, not a loss (half-1 final 1.0204, DD
+3.15% → 0.9883). v2 keeps every v1 entry/exit rule unchanged and adds one
+rule: while holding, once per position, when close >= entry close x 1.02,
+sell half the position (pct = round(50 x position value / equity), clamped
+20..100; 50 in the single-position case). The remaining half exits on the
+unchanged rules. The per-asset `scaled` flag is set on the scale-out and
+cleared when the position fully exits. Banking half at +2% locks in gains
+before the pullbacks that create the drawdown.
+
+| | Score | Final | Worst DD | Trades | Half 1 | Half 2 | Worst half |
+|---|---|---|---|---|---|---|---|
+| v1 (shipped) | 1.1091 | 1.1451 | 3.15% | 11 | 0.9883 | 1.0725 | 0.9883 |
+| **v2 (scale-out)** | **1.1005** | **1.1247** | **2.15%** | **17** | **0.9977** | **1.0547** | **0.9977** |
+
+Worst-half +0.0094, full −0.0086: a robustness improvement, not a return
+breakthrough. The +2% level is a plateau, not a knife-edge — fractions
+33–60% at +2% all give worst-half 0.9969–0.9977 (research plan
+`btc-ledger-v2-plan.md`, 6 rounds, ~76 configs, 11 strategy families; nothing
+tested beat v1's full-window 1.1091, and the 1.2569 causal bar was not reached
+— see the honest assessment below).
 
 ## The method
 
@@ -20,6 +45,9 @@ not sell every pullback and rebuy higher, which is what loses money here.
 - **Entry:** buy 100% of holdings into the ONE asset whose fast EMA(12) is
   above its slow EMA(32) and whose RSI(14) is in [30, 65]. One position at a
   time, no cooldown, no buys after step 275 (the last ~3h are hold-only).
+- **Scale-out (v2):** while holding, once per position, sell half when
+  close >= entry close x 1.02 (pct = round(50 x position value / equity),
+  clamped 20..100). The remaining half exits on the rules below.
 - **Exit:** sell 100% when RSI(14) > 75 (overbought), or fast EMA < slow EMA
   x (1 - 1%) (trend broken), or equity drawdown vs the 96-line trailing peak
   > 8% (regime reversal insurance).
@@ -85,40 +113,53 @@ a trading signal — it never fires on the practice window.
 - The TypeScript `main.ts` was diffed against the reference Python strategy
   over all 864 practice lines: **0 differing decisions**.
 - `grade-local --driver process` on this `main.ts` reproduces the simulator
-  exactly: score 1,109,057,103,636 pBTC, final 1,145,104,177,631 pBTC,
-  drawdown 31,479 ppm, 11 trades (ETH 4, SOL 4, RAY 3). The only
+  exactly: score 1,100,519,145,216 pBTC, final 1,124,698,483,559 pBTC,
+  drawdown 21,498 ppm, 17 trades (6 buys, 6 scale-out sells, 5 full sells;
+  the last RAY position is closed by the engine at the end). The only
   grade-local mismatch is the Node version (this machine runs v24.22.1, the
   server grader runs v26.13.1), which moves `result_sha256`, not the score.
 - Two runs give identical decisions on every line (deterministic, no
   randomness, no wall-clock, no network).
 
-## Practice-window trades (steps)
+## Practice-window trades (steps, v2)
 
 | Step | Asset | Action |
 |---|---|---|
 | 48 | RAY | buy 100% |
+| 75 | RAY | sell 50% (scale-out, +2%) |
 | 125 | RAY | sell 100% (RSI > 75) |
 | 127 | ETH | buy 100% |
+| 230 | ETH | sell 50% (scale-out, +2%) |
 | 231 | ETH | sell 100% (RSI > 75) |
 | 232 | ETH | buy 100% |
+| 241 | ETH | sell 50% (scale-out, +2%) |
 | 242 | ETH | sell 100% (RSI > 75) |
 | 244 | SOL | buy 100% |
+| 248 | SOL | sell 50% (scale-out, +2%) |
 | 250 | SOL | sell 100% (RSI > 75) |
 | 253 | SOL | buy 100% |
+| 261 | SOL | sell 50% (scale-out, +2%) |
 | 263 | SOL | sell 100% (RSI > 75) |
 | 264 | RAY | buy 100% (held to the end) |
+| 276 | RAY | sell 50% (scale-out, +2%) |
 
 ## Honest assessment
 
-- Practice score 1.1091 beats hold (1.0000) and buy-and-hold ETH (1.0689),
-  and it is a genuinely causal strategy (no look-ahead, no replay).
+- Practice score 1.1005 beats hold (1.0000) and buy-and-hold ETH (1.0689),
+  and it is a genuinely causal strategy (no look-ahead, no replay). It gives
+  up 0.0086 of v1's full-window score to cut the worst drawdown from 3.15%
+  to 2.15% and lift the worst walk-forward half from 0.9883 to 0.9977.
 - It does **not** reach the first genuinely causal entry on the dev board
   (rank 100, 1.2569 BTC, 121 trades) or the DP optimum (1.4295, perfect
   foresight, not causal). The swing-trading edge that entry captures was not
   reproducible causally here without whipsaw: every breakout / fast-crossover
-  variant tested scored 0.85-1.00.
-- Walk-forward is honest but not flattering: half 1 scores 0.9883 (below
-  hold) and half 2 scores 1.0725. The strategy is regime-sensitive: it wins
+  variant tested scored 0.85-1.00, and ~76 configs across 11 strategy
+  families (research plan `btc-ledger-v2-plan.md`) found nothing that beats
+  v1's full-window 1.1091. The bar's internals are not observable from the
+  leaderboard, so how it reaches 1.2569 cannot be verified — and its
+  practice-window number may itself regress on the unseen final window.
+- Walk-forward is honest but not flattering: half 1 scores 0.9977 (below
+  hold) and half 2 scores 1.0547. The strategy is regime-sensitive: it wins
   when the alts trend up vs BTC and roughly holds its own when they chop.
   On the unseen final window (Dec 11-14), a downtrend for alts would leave
   it mostly flat (the trend filter blocks buys) with the 8% drawdown exit as
